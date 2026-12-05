@@ -65,15 +65,16 @@ impl<T: Clone + PartialEq> ArrayLike for MemBackendVec<T> {
     }
 
     fn push(&mut self, item: Self::Value) -> Result<usize, Self::Error> {
-        self.db
+        let mut db = self
+            .db
             .write()
-            .map_err(|e| MerkleMountainRangeError::BackendError(e.to_string()))?
-            .push(item);
-        Ok(self.len()?.saturating_sub(1))
+            .map_err(|e| MerkleMountainRangeError::BackendError(e.to_string()))?;
+        db.push(item);
+        Ok(db.len().saturating_sub(1))
     }
 
     fn get(&self, index: usize) -> Option<Self::Value> {
-        self.db.read().expect("Poisoned lock").get(index)
+        self.db.read().ok()?.as_slice().get(index).cloned()
     }
 
     fn clear(&mut self) -> Result<(), Self::Error> {
@@ -85,14 +86,11 @@ impl<T: Clone + PartialEq> ArrayLike for MemBackendVec<T> {
     }
 
     fn position(&self, item: &Self::Value) -> Result<Option<usize>, Self::Error> {
-        for index in 0..self.len()? {
-            if let Some(stored_item) = self.get(index) &&
-                stored_item == *item
-            {
-                return Ok(Some(index));
-            }
-        }
-        Ok(None)
+        let db = self
+            .db
+            .read()
+            .map_err(|e| MerkleMountainRangeError::BackendError(e.to_string()))?;
+        Ok(db.iter().position(|stored_item| stored_item == item))
     }
 }
 
@@ -108,15 +106,12 @@ impl<T: Clone + PartialEq> ArrayLikeExt for MemBackendVec<T> {
     }
 
     fn shift(&mut self, n: usize) -> Result<(), MerkleMountainRangeError> {
-        let drain_n = min(
-            n,
-            self.len()
-                .map_err(|e| MerkleMountainRangeError::BackendError(e.to_string()))?,
-        );
-        self.db
+        let mut db = self
+            .db
             .write()
-            .map_err(|e| MerkleMountainRangeError::BackendError(e.to_string()))?
-            .drain(0..drain_n);
+            .map_err(|e| MerkleMountainRangeError::BackendError(e.to_string()))?;
+        let drain_n = min(n, db.len());
+        db.drain(0..drain_n);
         Ok(())
     }
 
@@ -136,5 +131,33 @@ impl<T: Clone + PartialEq> ArrayLikeExt for MemBackendVec<T> {
             .map(|v| Ok(v.clone()))
             .for_each(f);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    #[test]
+    fn get_and_position_do_not_panic_when_lock_is_poisoned() {
+        let mut backend = MemBackendVec::new();
+        assert_eq!(backend.push(10i32).unwrap(), 0);
+        assert_eq!(backend.push(20i32).unwrap(), 1);
+        assert_eq!(backend.position(&20).unwrap(), Some(1));
+
+        let poisoned_clone = backend.clone();
+        let res = catch_unwind(AssertUnwindSafe(move || {
+            let _guard = poisoned_clone.db.write().unwrap();
+            panic!("intentional poison");
+        }));
+        assert!(res.is_err());
+
+        assert_eq!(backend.get(0), None);
+        assert!(matches!(
+            backend.position(&10),
+            Err(MerkleMountainRangeError::BackendError(_))
+        ));
     }
 }

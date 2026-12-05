@@ -35,9 +35,27 @@ use crate::{BalancedBinaryMerkleTree, Hash, common::hash_together};
 
 /// Node indices are `u32`, so no balanced tree has more than 32 levels.
 const MAX_HEIGHT: u32 = 32;
+const MAX_HEIGHT_USIZE: usize = 32;
 
 fn cast_to_u32(value: usize) -> Result<u32, BalancedBinaryMerkleProofError> {
     u32::try_from(value).map_err(|_| BalancedBinaryMerkleProofError::MathOverflow)
+}
+
+/// Exact number of parent steps from `node_index` up to the root (node 0).
+fn expected_node_height(node_index: u32) -> u32 {
+    u64::from(node_index).saturating_add(1).ilog2()
+}
+
+/// Sibling of a non-root node in 0-based breadth-first heap order (`2p + 1` is left, `2p + 2` is right).
+fn sibling_node_index(node_index: u32) -> Option<u32> {
+    if node_index == 0 {
+        return None;
+    }
+    if node_index & 1 == 1 {
+        node_index.checked_add(1)
+    } else {
+        node_index.checked_sub(1)
+    }
 }
 
 /// Inclusion proof for a single node of a [`BalancedBinaryMerkleTree`].
@@ -65,6 +83,9 @@ where D: Digest
     /// hashes before relying on the position.
     #[must_use = "Must use the result of the proof verification"]
     pub fn verify(&self, root: &Hash, leaf_hash: Hash) -> bool {
+        if self.path.len() > MAX_HEIGHT_USIZE {
+            return false;
+        }
         let mut computed_root = leaf_hash;
         let mut node_index = self.node_index;
         for sibling in &self.path {
@@ -88,6 +109,9 @@ where D: Digest
         tree: &BalancedBinaryMerkleTree<D>,
         leaf_index: usize,
     ) -> Result<Self, BalancedBinaryMerkleProofError> {
+        if leaf_index >= tree.num_leaf_nodes() {
+            return Err(BalancedBinaryMerkleProofError::TreeDoesNotContainLeafIndex { leaf_index });
+        }
         let node_index = tree.get_node_index(leaf_index);
         let mut index = node_index;
         let mut path = Vec::new();
@@ -146,9 +170,10 @@ pub enum MergedBalancedBinaryMerkleIndexOrHash {
 
 /// Several [`BalancedBinaryMerkleProof`]s for the same tree merged into one, sharing the common parts of their paths.
 ///
-/// Leaves and internal nodes are hashed identically (no domain separation), so callers must domain-separate leaf
-/// hashes. The proof whose walk reaches the root must end at node index 0 and no walk may step past the root; node
-/// indices of proofs merged into another only decide left/right order. Proofs with heights above 32 are rejected.
+/// Leaves and internal nodes are hashed identically (no domain separation), so callers must check that every
+/// `node_index` lies in the leaf range or domain-separate leaf hashes. Every proof's `node_index` is bound to its
+/// height and to its sibling merge point up to node index 0, duplicate node indices are rejected, and proofs with
+/// heights above 32 are rejected.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct MergedBalancedBinaryMerkleProof<D> {
     paths: Vec<Vec<MergedBalancedBinaryMerkleIndexOrHash>>,
@@ -171,7 +196,12 @@ where D: Digest
             .max()
             .ok_or(BalancedBinaryMerkleProofError::CantMergeZeroProofs)?;
         let mut seen = HashSet::new();
-        if max_height > MAX_HEIGHT || !proofs.iter().all(|proof| seen.insert(proof.node_index)) {
+        if max_height > MAX_HEIGHT ||
+            !proofs
+                .iter()
+                .zip(&heights)
+                .all(|(proof, &h)| h == expected_node_height(proof.node_index) && seen.insert(proof.node_index))
+        {
             return Err(BalancedBinaryMerkleProofError::BadProofSemantics);
         }
 
@@ -184,8 +214,15 @@ where D: Digest
             for (index, proof) in proofs.iter().enumerate() {
                 // If this path was already joined ignore it.
                 if !join_indices.get(index).expect("Index should expect") && proof.path.len() > height as usize {
-                    let parent = indices.get(index).expect("Index should expect").saturating_sub(1) >> 1;
-                    if let Some(other_proof_idx) = hash_map.insert(parent, index) {
+                    let cur = *indices.get(index).expect("Index should expect");
+                    if cur == 0 {
+                        return Err(BalancedBinaryMerkleProofError::BadProofSemantics);
+                    }
+                    let parent = cur.saturating_sub(1) >> 1;
+                    if let Some((other_proof_idx, other_cur)) = hash_map.insert(parent, (index, cur)) {
+                        if sibling_node_index(cur) != Some(other_cur) {
+                            return Err(BalancedBinaryMerkleProofError::BadProofSemantics);
+                        }
                         *join_indices.get_mut(index).expect("Index should expect") = true;
                         // The other proof doesn't need a hash, it needs an index to this hash. It must have
                         // contributed a hash at this height, otherwise the proofs we were given cannot be merged
@@ -227,6 +264,7 @@ where D: Digest
     /// `Err(BalancedBinaryMerkleProofError::RootMismatch)` if the computed root does not match `root`.
     ///
     /// Node indices are `u32`, so no balanced tree has more than 32 levels; proofs with a larger height are rejected.
+    #[allow(clippy::too_many_lines)]
     pub fn verify_consume(mut self, root: &Hash, leaf_hashes: Vec<Hash>) -> Result<(), BalancedBinaryMerkleProofError> {
         // Check that the proof and verifier data match
         let n = self.node_indices.len(); // number of merged proofs
@@ -242,6 +280,15 @@ where D: Digest
             .ok_or(BalancedBinaryMerkleProofError::CantMergeZeroProofs)?;
         if max_height > MAX_HEIGHT {
             return Err(BalancedBinaryMerkleProofError::BadProofSemantics);
+        }
+        let mut seen_nodes = HashSet::with_capacity(n);
+        for ((&node_index, &height), path) in self.node_indices.iter().zip(&self.heights).zip(&self.paths) {
+            if height != expected_node_height(node_index) ||
+                path.len() > usize::try_from(height).unwrap_or(usize::MAX) ||
+                !seen_nodes.insert(node_index)
+            {
+                return Err(BalancedBinaryMerkleProofError::BadProofSemantics);
+            }
         }
         let mut consumed = HashSet::new();
         // We need to compute the hashes row by row to be sure they are processed correctly.
@@ -279,43 +326,50 @@ where D: Digest
                     continue;
                 };
                 // No walk may step past the root
-                if *self.node_indices.get(index).expect("Should exist") == 0 {
+                let cur_node_index = *self.node_indices.get(index).expect("Should exist");
+                if cur_node_index == 0 {
                     return Err(BalancedBinaryMerkleProofError::BadProofSemantics);
                 }
 
                 let hash = match hash_or_index {
-                    MergedBalancedBinaryMerkleIndexOrHash::Index(index) => {
-                        if !dangling_paths
-                            .remove(&usize::try_from(index).map_err(|_| BalancedBinaryMerkleProofError::MathOverflow)?)
-                        {
+                    MergedBalancedBinaryMerkleIndexOrHash::Index(other_idx) => {
+                        let other_idx =
+                            usize::try_from(other_idx).map_err(|_| BalancedBinaryMerkleProofError::MathOverflow)?;
+                        if !dangling_paths.remove(&other_idx) {
                             // If some path is joining our path, that path should have ended.
                             return Err(BalancedBinaryMerkleProofError::BadProofSemantics);
                         }
-                        consumed
-                            .insert(usize::try_from(index).map_err(|_| BalancedBinaryMerkleProofError::MathOverflow)?);
-                        let index = usize::try_from(index).map_err(|_| BalancedBinaryMerkleProofError::MathOverflow)?;
+                        if sibling_node_index(cur_node_index) != self.node_indices.get(other_idx).copied() {
+                            return Err(BalancedBinaryMerkleProofError::BadProofSemantics);
+                        }
+                        consumed.insert(other_idx);
 
                         // The index must also point to one of the proofs
                         referenced
-                            .get(&index)
-                            .ok_or(BalancedBinaryMerkleProofError::IndexOutOfRange { index, len: n })?
+                            .get(&other_idx)
+                            .ok_or(BalancedBinaryMerkleProofError::IndexOutOfRange {
+                                index: other_idx,
+                                len: n,
+                            })?
                     },
                     MergedBalancedBinaryMerkleIndexOrHash::Hash(ref hash) => hash,
                 };
                 // Left (2k + 1) or right (2k) sibling?
-                if self.node_indices.get(index).expect("Should exist") & 1 == 1 {
+                if cur_node_index & 1 == 1 {
                     *leaf = hash_together::<D>(leaf, hash);
                 } else {
                     *leaf = hash_together::<D>(hash, leaf);
                 }
                 // Parent
-                *self.node_indices.get_mut(index).expect("Should exist") =
-                    self.node_indices.get(index).expect("Should exist").saturating_sub(1) >> 1;
+                *self.node_indices.get_mut(index).expect("Should exist") = cur_node_index.saturating_sub(1) >> 1;
             }
             if !dangling_paths.is_empty() {
                 // Something path ended, but it's not joined with any other path.
                 return Err(BalancedBinaryMerkleProofError::BadProofSemantics);
             }
+        }
+        if !self.paths.iter().all(Vec::is_empty) {
+            return Err(BalancedBinaryMerkleProofError::BadProofSemantics);
         }
         if consumed.len().saturating_add(1) < self.paths.len() {
             // If the proof is valid then all but one paths will be consumed by other paths.
@@ -748,5 +802,143 @@ mod test {
 
         let merged = MergedBalancedBinaryMerkleProof::create_from_proofs(&[proof]).unwrap();
         merged.verify_consume(&root, vec![leaves[0].clone()]).unwrap();
+    }
+
+    #[test]
+    fn generate_proof_rejects_leaf_zero_on_empty_tree() {
+        let bmt = BalancedBinaryMerkleTree::<TestHasher>::create(vec![]);
+        let err = BalancedBinaryMerkleProof::<TestHasher>::generate_proof(&bmt, 0).unwrap_err();
+        assert!(matches!(
+            err,
+            BalancedBinaryMerkleProofError::TreeDoesNotContainLeafIndex { leaf_index: 0 }
+        ));
+    }
+
+    #[test]
+    fn merged_rejects_duplicate_node_indices_and_non_sibling_merges() {
+        // 3-leaf tree: valid leaf node indices are 2 (leaf 0), 3 (leaf 1), 4 (leaf 2).
+        let leaves3 = (0..3u8).map(|i| vec![i; 32]).collect::<Vec<_>>();
+        let bmt3 = BalancedBinaryMerkleTree::<TestHasher>::create(leaves3.clone());
+        let root3 = bmt3.get_merkle_root();
+
+        // Forged proof claiming leaf 0's hash sits at leaf 2's node_index (4) instead of node_index 2.
+        let forged_non_sibling = MergedBalancedBinaryMerkleProof::<TestHasher> {
+            paths: vec![
+                vec![
+                    MergedBalancedBinaryMerkleIndexOrHash::Index(1),
+                    MergedBalancedBinaryMerkleIndexOrHash::Hash(leaves3[2].clone()),
+                ],
+                vec![],
+            ],
+            node_indices: vec![3, 4],
+            heights: vec![2, 1],
+            _phantom: PhantomData,
+        };
+        assert!(matches!(
+            forged_non_sibling
+                .verify_consume(&root3, vec![leaves3[1].clone(), leaves3[0].clone()])
+                .unwrap_err(),
+            BalancedBinaryMerkleProofError::BadProofSemantics
+        ));
+
+        // Ancestor (internal node 1) + descendant (leaf node 3) must be rejected by create_from_proofs.
+        let proof_leaf_3 = BalancedBinaryMerkleProof::generate_proof(&bmt3, 1).unwrap();
+        let proof_internal_1 = BalancedBinaryMerkleProof::<TestHasher> {
+            path: vec![leaves3[0].clone()],
+            node_index: 1,
+            _phantom: PhantomData,
+        };
+        assert!(proof_internal_1.verify(&root3, bmt3.get_hash(1).unwrap().clone()));
+        assert!(matches!(
+            MergedBalancedBinaryMerkleProof::create_from_proofs(&[proof_leaf_3, proof_internal_1]).unwrap_err(),
+            BalancedBinaryMerkleProofError::BadProofSemantics
+        ));
+
+        // Deserialized merged proof with duplicate node_indices [3, 3] on a 4-leaf tree must be rejected.
+        let leaves4 = (0..4u8).map(|i| vec![i; 32]).collect::<Vec<_>>();
+        let bmt4 = BalancedBinaryMerkleTree::<TestHasher>::create(leaves4.clone());
+        let root4 = bmt4.get_merkle_root();
+        let forged_dup = MergedBalancedBinaryMerkleProof::<TestHasher> {
+            paths: vec![
+                vec![
+                    MergedBalancedBinaryMerkleIndexOrHash::Hash(bmt4.get_hash(2).unwrap().clone()),
+                    MergedBalancedBinaryMerkleIndexOrHash::Index(1),
+                ],
+                vec![],
+            ],
+            node_indices: vec![3, 3],
+            heights: vec![2, 2],
+            _phantom: PhantomData,
+        };
+        assert!(matches!(
+            forged_dup
+                .verify_consume(&root4, vec![leaves4[0].clone(), leaves4[1].clone()])
+                .unwrap_err(),
+            BalancedBinaryMerkleProofError::BadProofSemantics
+        ));
+    }
+
+    #[test]
+    fn merged_rejects_unconsumed_extra_path_entries() {
+        let leaves = vec![vec![1u8; 32], vec![2u8; 32]];
+        let bmt = BalancedBinaryMerkleTree::<TestHasher>::create(leaves.clone());
+        let root = bmt.get_merkle_root();
+        let proof = BalancedBinaryMerkleProof::generate_proof(&bmt, 0).unwrap();
+        let mut merged = MergedBalancedBinaryMerkleProof::create_from_proofs(&[proof]).unwrap();
+        merged
+            .paths
+            .first_mut()
+            .unwrap()
+            .insert(0, MergedBalancedBinaryMerkleIndexOrHash::Index(u64::MAX));
+        assert!(matches!(
+            merged.verify_consume(&root, vec![leaves[0].clone()]).unwrap_err(),
+            BalancedBinaryMerkleProofError::BadProofSemantics
+        ));
+    }
+
+    #[test]
+    fn honest_merges_verify_across_all_small_tree_shapes_and_orders() {
+        let oversized = BalancedBinaryMerkleProof::<TestHasher> {
+            path: vec![vec![0u8; 32]; MAX_HEIGHT_USIZE + 1],
+            node_index: u32::MAX,
+            _phantom: PhantomData,
+        };
+        assert!(!oversized.verify(&vec![0u8; 32], vec![0u8; 32]));
+
+        for n in 1..=20usize {
+            let leaves = (0..n)
+                .map(|i| [i.to_le_bytes().to_vec(), vec![0u8; 24]].concat())
+                .collect::<Vec<_>>();
+            let bmt = BalancedBinaryMerkleTree::<TestHasher>::create(leaves.clone());
+            let root = bmt.get_merkle_root();
+            let all_proofs = (0..n)
+                .map(|i| BalancedBinaryMerkleProof::generate_proof(&bmt, i).unwrap())
+                .collect::<Vec<_>>();
+
+            // Forward and reverse full merges
+            let merged_fwd = MergedBalancedBinaryMerkleProof::create_from_proofs(&all_proofs).unwrap();
+            merged_fwd.verify_consume(&root, leaves.clone()).unwrap();
+
+            let mut rev_proofs = all_proofs.clone();
+            rev_proofs.reverse();
+            let mut rev_leaves = leaves.clone();
+            rev_leaves.reverse();
+            let merged_rev = MergedBalancedBinaryMerkleProof::create_from_proofs(&rev_proofs).unwrap();
+            merged_rev.verify_consume(&root, rev_leaves).unwrap();
+
+            // Every ordered pair of distinct leaves
+            for i in 0..n {
+                for j in 0..n {
+                    if i == j {
+                        continue;
+                    }
+                    let pair = [all_proofs[i].clone(), all_proofs[j].clone()];
+                    let merged_pair = MergedBalancedBinaryMerkleProof::create_from_proofs(&pair).unwrap();
+                    merged_pair
+                        .verify_consume(&root, vec![leaves[i].clone(), leaves[j].clone()])
+                        .unwrap();
+                }
+            }
+        }
     }
 }

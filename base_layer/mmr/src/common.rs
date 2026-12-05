@@ -154,20 +154,33 @@ pub fn family_branch(pos: usize, last_pos: usize) -> Vec<(usize, usize)> {
     let mut peak: usize = 1 << height;
     let mut branch = vec![];
     let mut current = pos;
-    let mut sibling;
     while current < last_pos {
-        if (peak_map & peak) == 0 {
-            current = current.saturating_add(peak.saturating_mul(2));
-            sibling = current.saturating_sub(1);
-        } else {
-            current = current.saturating_add(1);
-            sibling = current.saturating_sub(peak.saturating_mul(2));
+        let Some(two_peak) = peak.checked_mul(2) else {
+            break;
         };
-        if current > last_pos {
+        let (next_current, sibling) = if (peak_map & peak) == 0 {
+            let Some(parent) = current.checked_add(two_peak) else {
+                break;
+            };
+            (parent, parent.saturating_sub(1))
+        } else {
+            let Some(parent) = current.checked_add(1) else {
+                break;
+            };
+            let Some(sib) = parent.checked_sub(two_peak) else {
+                break;
+            };
+            (parent, sib)
+        };
+        if next_current > last_pos {
             break;
         }
-        branch.push((current, sibling));
-        peak <<= 1;
+        branch.push((next_current, sibling));
+        current = next_current;
+        let Some(next_peak) = peak.checked_shl(1) else {
+            break;
+        };
+        peak = next_peak;
     }
     branch
 }
@@ -447,5 +460,37 @@ mod test {
         assert_eq!(find_peaks(3).unwrap(), vec![2]);
         assert_eq!(find_peaks(usize::MAX).unwrap(), [18446744073709551614].to_vec());
         assert_eq!(find_peaks(usize::MAX - 1), None);
+    }
+
+    #[test]
+    fn family_branch_stops_at_max_height_peak() {
+        use blake2::Blake2b;
+        use digest::consts::U32;
+
+        use crate::MerkleProof;
+
+        let branch = family_branch(0, usize::MAX);
+        assert_eq!(branch.len(), 63);
+        assert_eq!(branch.last().copied(), Some((usize::MAX - 1, usize::MAX - 2)));
+        assert!(family_branch(usize::MAX - 1, usize::MAX).is_empty());
+
+        let right_leaf = (1usize << 63) - 1;
+        let right_branch = family_branch(right_leaf, usize::MAX);
+        assert_eq!(right_branch.len(), 63);
+        assert_eq!(right_branch.last().copied(), Some((usize::MAX - 1, (1usize << 63) - 2)));
+
+        // A valid 63-sibling inclusion proof for leaf 0 in an MMR of size usize::MAX must verify.
+        let leaf0 = vec![7u8; 32];
+        let siblings = (0..63u8).map(|i| vec![i; 32]).collect::<Vec<_>>();
+        let peak_hash = siblings
+            .iter()
+            .fold(leaf0.clone(), |acc, sib| hash_together::<Blake2b<U32>>(&acc, sib));
+        let root = Blake2b::<U32>::digest(&peak_hash).to_vec();
+        let proof = MerkleProof {
+            mmr_size: usize::MAX,
+            path: siblings,
+            peaks: Vec::new(),
+        };
+        assert_eq!(proof.verify_leaf::<Blake2b<U32>>(&root, &leaf0, LeafIndex(0)), Ok(()));
     }
 }

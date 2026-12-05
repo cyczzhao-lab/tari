@@ -47,9 +47,50 @@ pub enum BalancedBinaryMerkleTreeError {
 /// susceptible to second-preimage attacks. The caller _must_ ensure that the hashers used to pre-hash leaf nodes and
 /// instantiate the tree cannot produce collisions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "RawBalancedBinaryMerkleTree<D>")]
+#[serde(bound(deserialize = "D: Digest", serialize = ""))]
 pub struct BalancedBinaryMerkleTree<D> {
     hashes: Vec<Hash>,
     _phantom: PhantomData<D>,
+}
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = ""))]
+struct RawBalancedBinaryMerkleTree<D> {
+    hashes: Vec<Hash>,
+    _phantom: PhantomData<D>,
+}
+
+impl<D: Digest> TryFrom<RawBalancedBinaryMerkleTree<D>> for BalancedBinaryMerkleTree<D> {
+    type Error = &'static str;
+
+    fn try_from(raw: RawBalancedBinaryMerkleTree<D>) -> Result<Self, Self::Error> {
+        let len = raw.hashes.len();
+        if len > 0 {
+            if len & 1 == 0 {
+                return Err("BalancedBinaryMerkleTree: non-empty tree must have an odd number of nodes");
+            }
+            let internal_cnt = len >> 1;
+            for i in 0..internal_cnt {
+                let left = raw
+                    .hashes
+                    .get(i.saturating_mul(2).saturating_add(1))
+                    .ok_or("BalancedBinaryMerkleTree: missing left child")?;
+                let right = raw
+                    .hashes
+                    .get(i.saturating_mul(2).saturating_add(2))
+                    .ok_or("BalancedBinaryMerkleTree: missing right child")?;
+                let expected = hash_together::<D>(left, right);
+                if raw.hashes.get(i) != Some(&expected) {
+                    return Err("BalancedBinaryMerkleTree: internal node hash does not match children");
+                }
+            }
+        }
+        Ok(Self {
+            hashes: raw.hashes,
+            _phantom: PhantomData,
+        })
+    }
 }
 
 impl<D> BalancedBinaryMerkleTree<D>
@@ -181,5 +222,34 @@ mod test {
             bmt.find_leaf_index_for_hash(&bmt.get_merkle_root()),
             Err(BalancedBinaryMerkleTreeError::LeafNotFound)
         );
+    }
+
+    #[test]
+    fn deserialize_rejects_even_node_count_and_tampered_internal_hashes() {
+        type TestTree = BalancedBinaryMerkleTree<DomainSeparatedHasher<Blake2b<U32>, TestDomain>>;
+
+        for count in [0u8, 1, 5] {
+            let tree = TestTree::create((0..count).map(|i| vec![i; 32]).collect());
+            let bytes = bincode::serialize(&tree).unwrap();
+            let decoded: TestTree = bincode::deserialize(&bytes).unwrap();
+            assert_eq!(decoded.get_merkle_root(), tree.get_merkle_root());
+            assert_eq!(decoded.num_leaf_nodes(), usize::from(count));
+
+            let json = serde_json::to_string(&tree).unwrap();
+            let decoded_json: TestTree = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded_json.get_merkle_root(), tree.get_merkle_root());
+        }
+
+        let even_hashes: Vec<Vec<u8>> = vec![vec![1u8; 32], vec![2u8; 32]];
+        let even_bytes = bincode::serialize(&even_hashes).unwrap();
+        assert!(bincode::deserialize::<TestTree>(&even_bytes).is_err());
+        let even_json = serde_json::json!({ "hashes": even_hashes, "_phantom": null });
+        assert!(serde_json::from_value::<TestTree>(even_json).is_err());
+
+        let tampered_hashes: Vec<Vec<u8>> = vec![vec![0xffu8; 32], vec![1u8; 32], vec![2u8; 32]];
+        let tampered_bytes = bincode::serialize(&tampered_hashes).unwrap();
+        assert!(bincode::deserialize::<TestTree>(&tampered_bytes).is_err());
+        let tampered_json = serde_json::json!({ "hashes": tampered_hashes, "_phantom": null });
+        assert!(serde_json::from_value::<TestTree>(tampered_json).is_err());
     }
 }

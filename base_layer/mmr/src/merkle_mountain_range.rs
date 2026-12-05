@@ -166,14 +166,22 @@ where
         if height != 0 {
             return Err(MerkleMountainRangeError::CorruptDataStructure);
         }
+        let _after_leaf = pos.checked_add(1).ok_or(MerkleMountainRangeError::MaximumSizeReached)?;
 
-        self.push_hash(hash.clone())?;
+        let mut staged = Vec::with_capacity((peak_map.trailing_ones() as usize).saturating_add(1));
+        staged.push(hash.clone());
         let mut last_hash = hash;
-        // hash with all immediately preceding peaks, as indicated by peak map
-        let mut peak = 1;
+        // Compute all merged parent peaks before mutating the backend so a missing peak or size overflow leaves the MMR
+        // intact.
+        let mut peak = 1usize;
         while (peak_map & peak) != 0 {
-            // left_sibling can never be out of bounds (>= len) because peak can never be 0
-            let left_sibling = pos.saturating_add(1).saturating_sub(peak.saturating_mul(2));
+            let two_peak = peak
+                .checked_mul(2)
+                .ok_or(MerkleMountainRangeError::MaximumSizeReached)?;
+            let next_pos = pos.checked_add(1).ok_or(MerkleMountainRangeError::MaximumSizeReached)?;
+            let left_sibling = next_pos
+                .checked_sub(two_peak)
+                .ok_or(MerkleMountainRangeError::CorruptDataStructure)?;
             debug_assert!(
                 left_sibling < pos,
                 "left_sibling was greater than the reported number of elements contained in the impl of ArrayLike"
@@ -182,22 +190,27 @@ where
                 .hashes
                 .get(left_sibling)
                 .ok_or(MerkleMountainRangeError::HashNotFound(left_sibling))?;
-            peak = peak.saturating_mul(2);
-            pos = pos.saturating_add(1);
+            pos = next_pos;
             let new_hash = hash_together::<D>(&left_hash, &last_hash);
             last_hash = new_hash.clone();
-            self.push_hash(new_hash)?;
+            staged.push(new_hash);
+            match peak.checked_mul(2) {
+                Some(next_peak) => peak = next_peak,
+                None => break,
+            }
+        }
+        for node_hash in staged {
+            self.push_hash(node_hash)?;
         }
         Ok(pos)
     }
 
     /// Walks the nodes in the MMR and revalidates all parent hashes
     pub fn validate(&self) -> Result<(), MerkleMountainRangeError> {
+        let len = self.len()?;
+        find_peaks(len).ok_or(MerkleMountainRangeError::InvalidMmrSize)?;
         // iterate on all parent nodes
-        for n in 0..self
-            .len()
-            .map_err(|e| MerkleMountainRangeError::BackendError(e.to_string()))?
-        {
+        for n in 0..len {
             let height = bintree_height(n);
             if height > 0 {
                 let hash = self
@@ -272,6 +285,122 @@ where
     B2: ArrayLike<Value = Hash>,
 {
     fn eq(&self, other: &MerkleMountainRange<D, B2>) -> bool {
-        self.get_merkle_root() == other.get_merkle_root()
+        matches!((self.get_merkle_root(), other.get_merkle_root()), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use blake2::Blake2b;
+    use digest::consts::U32;
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+
+    type TestMmr<B> = MerkleMountainRange<Blake2b<U32>, B>;
+
+    #[derive(Serialize, Deserialize)]
+    struct RawPrunedMirror {
+        base_offset: usize,
+        peak_indices: Vec<usize>,
+        peak_hashes: Vec<Hash>,
+        hashes: Vec<Hash>,
+    }
+
+    struct MissingPeakBackend {
+        nodes: Vec<Hash>,
+        missing: usize,
+    }
+
+    impl ArrayLike for MissingPeakBackend {
+        type Error = MerkleMountainRangeError;
+        type Value = Hash;
+
+        fn len(&self) -> Result<usize, Self::Error> {
+            Ok(self.nodes.len())
+        }
+
+        fn is_empty(&self) -> Result<bool, Self::Error> {
+            Ok(self.nodes.is_empty())
+        }
+
+        fn push(&mut self, item: Hash) -> Result<usize, Self::Error> {
+            self.nodes.push(item);
+            Ok(self.nodes.len().saturating_sub(1))
+        }
+
+        fn get(&self, index: usize) -> Option<Hash> {
+            (index != self.missing).then(|| self.nodes.get(index)).flatten()
+        }
+
+        fn clear(&mut self) -> Result<(), Self::Error> {
+            self.nodes.clear();
+            Ok(())
+        }
+
+        fn position(&self, _item: &Hash) -> Result<Option<usize>, Self::Error> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn push_leaves_backend_intact_on_missing_peak_and_rejects_max_size_overflow() {
+        let mut base = TestMmr::new(Vec::new());
+        for i in 0..3u8 {
+            base.push(vec![i; 32]).unwrap();
+        }
+        assert_eq!(base.len().unwrap(), 4);
+
+        let mut mmr = TestMmr::new(MissingPeakBackend {
+            nodes: base.hashes,
+            missing: 2,
+        });
+        assert_eq!(mmr.push(vec![9u8; 32]), Err(MerkleMountainRangeError::HashNotFound(2)));
+        assert_eq!(mmr.len().unwrap(), 4);
+        assert!(find_peaks(mmr.len().unwrap()).is_some());
+
+        let raw = RawPrunedMirror {
+            base_offset: usize::MAX,
+            peak_indices: vec![usize::MAX - 1],
+            peak_hashes: vec![vec![5u8; 32]],
+            hashes: Vec::new(),
+        };
+        let pruned: PrunedHashSet = bincode::deserialize(&bincode::serialize(&raw).unwrap()).unwrap();
+        pruned.validate().unwrap();
+        let mut max_mmr = TestMmr::new(pruned);
+        assert_eq!(
+            max_mmr.push(vec![6u8; 32]),
+            Err(MerkleMountainRangeError::MaximumSizeReached)
+        );
+        max_mmr.hashes.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_incomplete_mmr_sizes() {
+        let h0 = vec![1u8; 32];
+        let h1 = vec![2u8; 32];
+        let h01 = hash_together::<Blake2b<U32>>(&h0, &h1);
+        let h3 = vec![3u8; 32];
+        let h4 = vec![4u8; 32];
+        let h34 = hash_together::<Blake2b<U32>>(&h3, &h4);
+
+        for nodes in [
+            vec![h0.clone(), h1.clone()],
+            vec![h0.clone(), h1.clone(), h01.clone(), h3.clone(), h4.clone()],
+            vec![h0, h1, h01, h3, h4, h34],
+        ] {
+            let mmr = TestMmr::new(nodes);
+            assert_eq!(mmr.validate(), Err(MerkleMountainRangeError::InvalidMmrSize));
+        }
+    }
+
+    #[test]
+    fn partial_eq_returns_false_when_either_root_errors() {
+        let mmr_a = TestMmr::new(vec![vec![1u8; 32], vec![2u8; 32]]);
+        let mmr_b = TestMmr::new(vec![vec![9u8; 32]; 5]);
+        assert!(mmr_a.get_merkle_root().is_err());
+        assert!(mmr_b.get_merkle_root().is_err());
+        assert_ne!(mmr_a, mmr_b);
+        assert_ne!(mmr_a, mmr_a);
     }
 }

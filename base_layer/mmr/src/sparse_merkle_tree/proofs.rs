@@ -7,6 +7,7 @@ use digest::{Digest, consts::U32};
 
 use crate::sparse_merkle_tree::{
     BranchNode,
+    EMPTY_NODE_HASH,
     EmptyNode,
     LeafNode,
     NodeHash,
@@ -14,7 +15,7 @@ use crate::sparse_merkle_tree::{
     SMTError,
     SparseMerkleTree,
     ValueHash,
-    bit_utils::{TraverseDirection, height_key},
+    bit_utils::{TraverseDirection, count_common_prefix, height_key},
 };
 
 /// An inclusion proof for a key-value pair in a sparse Merkle& tree.
@@ -158,6 +159,10 @@ impl<H: Digest<OutputSize = U32>> InclusionProof<H> {
     /// The function reconstructs the tree using the expected key and value hash, and then calculates the root hash.
     /// Validation succeeds if the calculated root hash matches the given root hash.
     pub fn validate(&self, expected_key: &NodeKey, expected_value: &ValueHash, expected_root: &NodeHash) -> bool {
+        // A branch node in a SparseMerkleTree never pairs a Leaf with an Empty sibling.
+        if self.siblings.last() == Some(&EMPTY_NODE_HASH) {
+            return false;
+        }
         // calculate expected leaf node hash
         let leaf_hash = LeafNode::<H>::hash_value(expected_key, expected_value);
         match self.calculate_root_hash(expected_key, leaf_hash) {
@@ -205,6 +210,15 @@ impl<H: Digest<OutputSize = U32>> ExclusionProof<H> {
     /// empty, or the existing leaf node has a different key to the expected key. The leaf hash is always recomputed
     /// from the leaf's key and value; the hash stored in the leaf is never trusted.
     pub fn validate(&self, expected_key: &NodeKey, expected_root: &NodeHash) -> bool {
+        // A terminal BranchNode never has an Empty sibling next to a Leaf or another Empty node.
+        if self.siblings.last() == Some(&EMPTY_NODE_HASH) {
+            return false;
+        }
+        if let Some(leaf) = &self.leaf &&
+            (leaf.key() == expected_key || count_common_prefix(leaf.key(), expected_key) < self.siblings.len())
+        {
+            return false;
+        }
         let leaf_hash = match &self.leaf {
             Some(leaf) => LeafNode::<H>::hash_value(leaf.key(), leaf.value()),
             None => (EmptyNode {}).hash().clone(),
@@ -213,12 +227,7 @@ impl<H: Digest<OutputSize = U32>> ExclusionProof<H> {
         let Some(root) = self.calculate_root_hash(expected_key, leaf_hash) else {
             return false;
         };
-        // For exclusion proof, roots must match AND existing leaf must be empty, or keys must not match
-        root == *expected_root &&
-            match &self.leaf {
-                Some(leaf) => leaf.key() != expected_key,
-                None => true,
-            }
+        root == *expected_root
     }
 }
 
@@ -379,5 +388,42 @@ mod test {
         assert!(proof.validate(&NodeKey::from([0b0111_0001; 32]), tree.hash()));
         // The key 96 does exist..
         assert!(!proof.validate(&NodeKey::from([0b0110_0000; 32]), tree.hash()));
+    }
+
+    #[test]
+    fn proofs_reject_non_canonical_empty_terminal_sibling_and_wrong_prefix_leaf() {
+        use crate::sparse_merkle_tree::EMPTY_NODE_HASH;
+
+        type H = Blake2b<U32>;
+        let expected_key = NodeKey::from([0x00u8; 32]);
+        let wrong_prefix_key = NodeKey::from([0x80u8; 32]);
+        let right_key = NodeKey::from([0xc0u8; 32]);
+        let v1 = ValueHash::from([1u8; 32]);
+        let v2 = ValueHash::from([2u8; 32]);
+
+        // Forged root placing wrong_prefix_key (bit 0 == 1) on the left side (bit 0 == 0) of height 0.
+        let wrong_leaf = LeafNode::<H>::new(wrong_prefix_key, v1.clone());
+        let right_hash = LeafNode::<H>::hash_value(&right_key, &v2);
+        let forged_wrong_side_root =
+            BranchNode::<H>::branch_hash(0, &NodeKey::default(), wrong_leaf.hash(), &right_hash);
+        let bad_ex_proof = ExclusionProof::<H>::new(vec![right_hash], Some(wrong_leaf));
+        assert!(!bad_ex_proof.validate(&expected_key, &forged_wrong_side_root));
+
+        // Forged root with a prohibited (Leaf, Empty) terminal branch at height 0.
+        let leaf0 = LeafNode::<H>::new(expected_key.clone(), v1.clone());
+        let same_side_other = LeafNode::<H>::new(NodeKey::from([0x01u8; 32]), v2);
+        let uncollapsed_leaf_root =
+            BranchNode::<H>::branch_hash(0, &NodeKey::default(), leaf0.hash(), &EMPTY_NODE_HASH);
+        let bad_in_proof = InclusionProof::<H>::new(vec![EMPTY_NODE_HASH.clone()]);
+        assert!(!bad_in_proof.validate(&expected_key, &v1, &uncollapsed_leaf_root));
+
+        let uncollapsed_ex_root =
+            BranchNode::<H>::branch_hash(0, &NodeKey::default(), same_side_other.hash(), &EMPTY_NODE_HASH);
+        let bad_uncollapsed_ex = ExclusionProof::<H>::new(vec![EMPTY_NODE_HASH.clone()], Some(same_side_other));
+        assert!(!bad_uncollapsed_ex.validate(&expected_key, &uncollapsed_ex_root));
+
+        let empty_empty_root = BranchNode::<H>::branch_hash(0, &NodeKey::default(), &EMPTY_NODE_HASH, &EMPTY_NODE_HASH);
+        let bad_empty_ex = ExclusionProof::<H>::new(vec![EMPTY_NODE_HASH], None);
+        assert!(!bad_empty_ex.validate(&expected_key, &empty_empty_root));
     }
 }

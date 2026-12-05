@@ -165,7 +165,11 @@ impl DoubleEndedIterator for PathIterator<'_> {
     }
 
     fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
-        self.cursor_back = self.cursor_back.checked_sub(n)?;
+        if n >= self.len() {
+            self.cursor_back = self.cursor_front;
+            return None;
+        }
+        self.cursor_back = self.cursor_back.saturating_sub(n);
         self.next_back()
     }
 }
@@ -733,6 +737,27 @@ mod test {
         assert_eq!(dirs, [Right, Right, Left, Left, Left, Right, Right, Right]);
         let dirs = key.as_directions().take(8).rev().collect::<Vec<_>>();
         assert_eq!(dirs, [Left, Left, Left, Right, Right, Right, Left, Left]);
+    }
+
+    #[test]
+    fn path_iterator_nth_back_exhausts_iterator_past_remaining_len() {
+        let mut key = [0u8; KEY_LENGTH];
+        key[0] = 0b1010_0000;
+        let key = NodeKey::from(key);
+
+        let mut skipped = key.as_directions().rev().skip(KEY_LENGTH * 8 + 1);
+        assert_eq!(skipped.next(), None);
+        assert_eq!(skipped.next(), None);
+
+        let mut iter = key.as_directions();
+        for _ in 0..250 {
+            assert!(iter.next().is_some());
+        }
+        assert_eq!(iter.len(), 6);
+        assert_eq!(iter.nth_back(6), None);
+        assert_eq!(iter.len(), 0);
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next_back(), None);
     }
 
     #[test]
